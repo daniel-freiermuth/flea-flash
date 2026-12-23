@@ -58,9 +58,7 @@ enum HexError {
     #[error("Line {line}: invalid hex digit")]
     InvalidHex { line: usize },
 
-    #[error(
-        "Line {line}: record has {bytes} bytes; minimum is 5 (count, address, type, checksum)"
-    )]
+    #[error("Line {line}: record has {bytes} bytes; minimum is 5 (count, address, type, checksum)")]
     RecordTooShort { line: usize, bytes: usize },
 
     #[error("Line {line}: byte count ({declared}) does not match actual data length ({actual})")]
@@ -82,7 +80,9 @@ enum HexError {
     )]
     UnalignedDataCount { line: usize, count: usize },
 
-    #[error("Line {line}: data record address 0x{address:04x} is not 4-byte aligned (firmware requirement)")]
+    #[error(
+        "Line {line}: data record address 0x{address:04x} is not 4-byte aligned (firmware requirement)"
+    )]
     UnalignedDataAddress { line: usize, address: u16 },
 
     #[error(
@@ -102,7 +102,9 @@ enum HexError {
     #[error("No extended linear address record (type 4) found; firmware requires at least one")]
     MissingExtendedAddress,
 
-    #[error("Line {line}: data record before the first extended linear address record (type 4); firmware would write it to an undefined address")]
+    #[error(
+        "Line {line}: data record before the first extended linear address record (type 4); firmware would write it to an undefined address"
+    )]
     DataBeforeExtendedAddress { line: usize },
 
     #[error("No EOF record (type 1) found")]
@@ -201,7 +203,15 @@ impl HexFile {
             .map_err(|()| HexError::InvalidHex { line: line_num })?;
 
         // Minimum: 1 (count) + 2 (addr) + 1 (type) + 1 (checksum) = 5 bytes
-        let [count, addr_hi, addr_lo, record_type, ref data @ .., checksum] = bytes[..] else {
+        let [
+            count,
+            addr_hi,
+            addr_lo,
+            record_type,
+            ref data @ ..,
+            checksum,
+        ] = bytes[..]
+        else {
             return Err(HexError::RecordTooShort {
                 line: line_num,
                 bytes: bytes.len(),
@@ -846,7 +856,7 @@ mod tests {
         ignore = "macOS ptys reject the IOSSIOSPEED ioctl serialport uses to set the baud rate on open"
     )]
     fn connect_port_resets_and_follows_confirmed_device_to_new_port() {
-        use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc};
+        use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
 
         let pty = || {
             let (master, slave) = serialport::TTYPort::pair().unwrap();
@@ -892,7 +902,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn connect_port_refuses_other_device_on_confirmed_port() {
-        use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc};
+        use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
 
         // The confirmed device (serial A) was unplugged while the prompt
         // waited; another FleaScope (serial B) now owns the same node and
@@ -922,7 +932,7 @@ mod tests {
         ignore = "macOS ptys reject the IOSSIOSPEED ioctl serialport uses to set the baud rate on open"
     )]
     fn connect_port_gives_up_when_confirmed_device_never_answers() {
-        use std::sync::{atomic::AtomicBool, atomic::Ordering, mpsc, Arc};
+        use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering, mpsc};
 
         // The confirmed device stays enumerated but never answers the
         // handshake, not even after a reset.
