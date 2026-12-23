@@ -1,7 +1,9 @@
 [package]
 name = "flea-flash"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+# fleascope-rs 1.1 (Cargo.lock) requires 1.95; keep in step with it.
+rust-version = "1.95"
 description = "Firmware flash tool for FleaScope devices"
 license = "MIT OR Apache-2.0"
 
