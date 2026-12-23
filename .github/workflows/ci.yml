@@ -45,6 +45,18 @@ jobs:
       # cargo) are reported only.
       - run: cargo clippy --locked --all-targets
 
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y libudev-dev
+      # Keep in step with `rust-version` in Cargo.toml. Fails when a code
+      # change or a Cargo.lock update (e.g. a newer fleascope-rs) needs a
+      # newer toolchain than the declared one.
+      - uses: dtolnay/rust-toolchain@1.95
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --all-targets
+
   test:
     strategy:
       fail-fast: false
