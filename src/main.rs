@@ -3,7 +3,7 @@ use fleascope_rs::{
     FlashProgress, FlashUpgradeError, FleaConnector, FleaConnectorError, FleaDevice,
     FleaTerminalError, IdleFleaTerminal, StatelessFleaTerminal,
 };
-use std::io::Write as _;
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
@@ -480,6 +480,27 @@ fn select_device(
     }
 }
 
+/// Ask on `prompt` whether to flash and read the answer from `input`.
+///
+/// Only `y` or `yes` (any case, surrounding whitespace ignored) confirms; any
+/// other answer, including end of input, aborts. With `skip` (`--yes`) neither
+/// stream is touched.
+fn confirm(skip: bool, input: &mut impl BufRead, prompt: &mut impl Write) -> Result<(), AppError> {
+    if skip {
+        return Ok(());
+    }
+
+    write!(prompt, "Flash this device? [y/N] ").map_err(AppError::PromptIo)?;
+    prompt.flush().map_err(AppError::PromptIo)?;
+
+    let mut answer = String::new();
+    input.read_line(&mut answer).map_err(AppError::ConfirmIo)?;
+    match answer.trim().to_lowercase().as_str() {
+        "y" | "yes" => Ok(()),
+        _ => Err(AppError::Aborted),
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Entry point
 // ──────────────────────────────────────────────────────────────────────────────
@@ -512,19 +533,11 @@ fn run(cli: &Cli) -> Result<(), AppError> {
     // ── 3. Confirm with the user ─────────────────────────────────────────────
     eprintln!("Target device: {} on {}", confirmed.name, confirmed.port);
 
-    if !cli.yes {
-        eprint!("Flash this device? [y/N] ");
-        std::io::stderr().flush().map_err(AppError::PromptIo)?;
-
-        let mut answer = String::new();
-        std::io::stdin()
-            .read_line(&mut answer)
-            .map_err(AppError::ConfirmIo)?;
-        match answer.trim().to_lowercase().as_str() {
-            "y" | "yes" => {}
-            _ => return Err(AppError::Aborted),
-        }
-    }
+    confirm(
+        cli.yes,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr(),
+    )?;
 
     // ── 4. Connect ───────────────────────────────────────────────────────────
     eprintln!("Connecting...");
@@ -806,6 +819,56 @@ mod tests {
             select_device(two, None, None),
             Err(AppError::AmbiguousDevice(_))
         ));
+    }
+
+    #[test]
+    fn confirm_skipped_neither_prompts_nor_reads() {
+        // "n" would abort if it were read.
+        let mut input: &[u8] = b"n\n";
+        let mut prompt = Vec::new();
+        assert!(confirm(true, &mut input, &mut prompt).is_ok());
+        assert_eq!(input, b"n\n");
+        assert_eq!(prompt, b"");
+    }
+
+    #[test]
+    fn confirm_accepts_only_y_or_yes() {
+        for answer in ["y\n", "Y\n", "yes\n", " YES\n", "y\r\n", "y"] {
+            let mut prompt = Vec::new();
+            let result = confirm(false, &mut answer.as_bytes(), &mut prompt);
+            assert!(result.is_ok(), "{answer:?} gave {result:?}");
+            assert_eq!(prompt, b"Flash this device? [y/N] ");
+        }
+        // "" is end of input (e.g. stdin is /dev/null), "\n" a bare Enter.
+        // Only the first line counts as the answer.
+        for answer in ["", "\n", "n\n", "no\n", "yess\n", "ye\n", "y y\n", "\ny\n"] {
+            let result = confirm(false, &mut answer.as_bytes(), &mut Vec::new());
+            assert!(
+                matches!(result, Err(AppError::Aborted)),
+                "{answer:?} gave {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn confirm_reports_unreadable_answer() {
+        let mut not_utf8: &[u8] = b"y\xff\n";
+        assert!(matches!(
+            confirm(false, &mut not_utf8, &mut Vec::new()),
+            Err(AppError::ConfirmIo(_))
+        ));
+    }
+
+    #[test]
+    fn confirm_does_not_read_an_answer_when_the_prompt_cannot_be_shown() {
+        let mut input: &[u8] = b"y\n";
+        // A zero-length buffer rejects every write.
+        let mut unwritable: &mut [u8] = &mut [];
+        assert!(matches!(
+            confirm(false, &mut input, &mut unwritable),
+            Err(AppError::PromptIo(_))
+        ));
+        assert_eq!(input, b"y\n");
     }
 
     #[test]

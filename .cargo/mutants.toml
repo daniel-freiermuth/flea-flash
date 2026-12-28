@@ -7,10 +7,9 @@ exclude_re = [
     # these for any change anywhere in the function body, and no hermetic test
     # can run the function, so they would fail every PR that touches it.
     # Mutants of individual lines inside these functions stay gated: they
-    # include pure, safety-relevant decisions (in `run`: which USB serial is
-    # recorded for the confirmed device, and whether the [y/N] prompt is
-    # skipped). A PR changing such a line fails until that decision is moved
-    # into a helper with tests, like select_device or reselect_port.
+    # can include pure, safety-relevant decisions. A PR changing such a line
+    # fails until that decision is moved into a helper with tests, like
+    # select_device, reselect_port or confirm.
     'replace (main|run|enumerate_fleascopes)\b',
     # Equivalent mutant: in `hi << 4 | lo` the low nibble of `hi << 4` is zero
     # and `lo` < 16, so `|` and `^` give the same byte; no test can catch it.
