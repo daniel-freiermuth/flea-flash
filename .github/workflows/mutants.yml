@@ -39,8 +39,8 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
       # Exit codes: 0 all caught/unviable (or no Rust lines changed), 2 missed
       # mutants, 3 timeouts, 4 baseline tests failed; anything but 0 fails the
-      # job. Each mutant costs one `cargo test` (~4 s, one test sleeps 2 s), so
-      # even a diff touching all 75 mutants fits well inside the cap; hitting
-      # the cap fails the job too.
+      # job. Each mutant costs one `cargo test` (~4 s, mostly handshake
+      # timeouts), so even a diff touching all 75 mutants fits well inside the
+      # cap; hitting the cap fails the job too.
       - run: cargo mutants --in-diff pr.diff --cargo-arg=--locked
         timeout-minutes: 30
