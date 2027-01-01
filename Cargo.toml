@@ -17,7 +17,11 @@ path = "src/main.rs"
 # --config 'patch.crates-io.fleascope-rs.path="../fleascope-rs"'
 # (and don't commit the Cargo.lock that produces: CI builds with --locked).
 fleascope-rs = "1.0"
-serialport = "4.8.1"
+# Without the default `libudev` feature, Linux enumeration reads USB
+# VID/PID/serial/product from sysfs (/sys/class/tty) instead of linking the
+# unmaintained libudev/libudev-sys FFI crates. Cargo unifies features, so
+# libudev stays enabled until fleascope-rs also drops serialport's defaults.
+serialport = { version = "4.8.1", default-features = false }
 clap = { version = "4.5", features = ["derive"] }
 thiserror = "2.0"
 log = "0.4"
