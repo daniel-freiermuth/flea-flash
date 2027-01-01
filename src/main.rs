@@ -378,15 +378,17 @@ const CONNECT_ATTEMPTS: usize = 3;
 /// Open the `confirmed` port and bring it to an idle terminal.
 ///
 /// Mirrors `FleaConnector`'s name-based connect: on a handshake timeout it
-/// sends `reset`, closes the port, waits, and enumerates again (`enumerate`),
-/// because the rebooted device can come back under a different port. After
-/// `CONNECT_ATTEMPTS` timed-out handshakes the timeout is returned. The
-/// device is found by USB serial number, never by product name, before the
-/// first open as well as after each reset, so the device that gets flashed is
-/// the one the user confirmed even if another took its port meanwhile.
+/// sends `reset`, closes the port, waits (`sleep`), and enumerates again
+/// (`enumerate`), because the rebooted device can come back under a different
+/// port. After `CONNECT_ATTEMPTS` timed-out handshakes the timeout is
+/// returned. The device is found by USB serial number, never by product name,
+/// before the first open as well as after each reset, so the device that gets
+/// flashed is the one the user confirmed even if another took its port
+/// meanwhile.
 fn connect_port(
     confirmed: &PortCandidate,
     mut enumerate: impl FnMut() -> Result<Vec<PortCandidate>, AppError>,
+    mut sleep: impl FnMut(Duration),
 ) -> Result<IdleFleaTerminal, AppError> {
     let find = |found: &[PortCandidate]| {
         reselect_port(confirmed, found).ok_or_else(|| FleaConnectorError::DeviceNotFound {
@@ -410,7 +412,7 @@ fn connect_port(
                 // Release the port so the re-enumerated device is not kept
                 // off its old device node.
                 drop(serial);
-                thread::sleep(Duration::from_secs(2));
+                sleep(Duration::from_secs(2));
                 port = find(&enumerate()?)?;
                 attempt += 1;
             }
@@ -543,7 +545,7 @@ fn run(cli: &Cli) -> Result<(), AppError> {
     eprintln!("Connecting...");
     // Connect to the confirmed device, with the library's reset-and-retry on
     // handshake timeout (FleaConnector::connect with Some(port) panics on it).
-    let mut terminal = connect_port(&confirmed, || enumerate_fleascopes(None))?;
+    let mut terminal = connect_port(&confirmed, || enumerate_fleascopes(None), thread::sleep)?;
     eprintln!("  Connected.");
 
     // ── 5. Flash ─────────────────────────────────────────────────────────────
@@ -886,21 +888,29 @@ mod tests {
     }
 
     /// Fake device on a pty master: records what it receives and, if
-    /// `answers`, replies with the prompt to `prompt on`.
+    /// `answers`, replies with the prompt to `prompt on`. The receiver gets a
+    /// message for each `reset` the device has read.
     #[cfg(unix)]
     fn fake_device(
         mut master: serialport::TTYPort,
         answers: bool,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> thread::JoinHandle<String> {
+    ) -> (thread::JoinHandle<String>, std::sync::mpsc::Receiver<()>) {
         use std::io::Read as _;
-        thread::spawn(move || {
+        let (reset_tx, reset_rx) = std::sync::mpsc::channel();
+        let device = thread::spawn(move || {
             let mut seen = Vec::new();
             let mut buf = [0u8; 64];
             let mut answered = false;
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                 match master.read(&mut buf) {
-                    Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                    Ok(n) if n > 0 => {
+                        seen.extend_from_slice(&buf[..n]);
+                        if seen.ends_with(b"reset\n") {
+                            // Tests that expect no reset drop the receiver.
+                            let _ = reset_tx.send(());
+                        }
+                    }
                     _ => thread::sleep(Duration::from_millis(10)),
                 }
                 if answers && !answered && seen.ends_with(b"prompt on\n") {
@@ -909,7 +919,17 @@ mod tests {
                 }
             }
             String::from_utf8_lossy(&seen).into_owned()
-        })
+        });
+        (device, reset_rx)
+    }
+
+    /// Stand-in for the wait after a reset: returns once the fake device has
+    /// read the `reset`, as opening its port again discards unread input.
+    #[cfg(unix)]
+    fn await_reset(resets: &std::sync::mpsc::Receiver<()>) {
+        resets
+            .recv_timeout(Duration::from_secs(5))
+            .expect("connect_port waited without having sent a reset");
     }
 
     #[cfg(unix)]
@@ -934,18 +954,26 @@ mod tests {
         let (other_master, _other_slave, other_path) = pty();
 
         let stop = Arc::new(AtomicBool::new(false));
-        let old = fake_device(old_master, false, Arc::clone(&stop));
-        let new = fake_device(new_master, true, Arc::clone(&stop));
-        let other = fake_device(other_master, true, Arc::clone(&stop));
+        let (old, old_resets) = fake_device(old_master, false, Arc::clone(&stop));
+        let (new, _) = fake_device(new_master, true, Arc::clone(&stop));
+        let (other, _) = fake_device(other_master, true, Arc::clone(&stop));
 
         let confirmed = cand(&old_path, Some("A"));
         // Before the reset the confirmed device is on its old port.
         let mut found = vec![cand(&other_path, Some("B")), cand(&old_path, Some("A"))];
-        let result = connect_port(&confirmed, || {
-            let current = found.clone();
-            found = vec![cand(&other_path, Some("B")), cand(&new_path, Some("A"))];
-            Ok(current)
-        });
+        let mut sleeps = Vec::new();
+        let result = connect_port(
+            &confirmed,
+            || {
+                let current = found.clone();
+                found = vec![cand(&other_path, Some("B")), cand(&new_path, Some("A"))];
+                Ok(current)
+            },
+            |duration| {
+                sleeps.push(duration);
+                await_reset(&old_resets);
+            },
+        );
 
         stop.store(true, Ordering::SeqCst);
         let (old, new, other) = (
@@ -954,6 +982,7 @@ mod tests {
             other.join().unwrap(),
         );
         assert!(result.is_ok(), "connect failed: {:?}", result.err());
+        assert_eq!(sleeps, [Duration::from_secs(2)]);
         assert!(
             old.contains("prompt on\n") && old.contains("reset\n"),
             "old port saw {old:?}"
@@ -973,11 +1002,11 @@ mod tests {
         let (master, slave) = serialport::TTYPort::pair().unwrap();
         let path = serialport::SerialPort::name(&slave).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let other = fake_device(master, true, Arc::clone(&stop));
+        let (other, _) = fake_device(master, true, Arc::clone(&stop));
 
         let confirmed = cand(&path, Some("A"));
         let found = vec![cand(&path, Some("B"))];
-        let result = connect_port(&confirmed, || Ok(found.clone()));
+        let result = connect_port(&confirmed, || Ok(found.clone()), |_| {});
 
         stop.store(true, Ordering::SeqCst);
         let other = other.join().unwrap();
@@ -995,31 +1024,39 @@ mod tests {
         ignore = "macOS ptys reject the IOSSIOSPEED ioctl serialport uses to set the baud rate on open"
     )]
     fn connect_port_gives_up_when_confirmed_device_never_answers() {
-        use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering, mpsc};
+        use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
 
         // The confirmed device stays enumerated but never answers the
         // handshake, not even after a reset.
         let (master, slave) = serialport::TTYPort::pair().unwrap();
         let path = serialport::SerialPort::name(&slave).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let device = fake_device(master, false, Arc::clone(&stop));
+        let (device, resets) = fake_device(master, false, Arc::clone(&stop));
 
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let confirmed = cand(&path, Some("A"));
-            let mut lookups = 0;
-            let result = connect_port(&confirmed, || {
+        let confirmed = cand(&path, Some("A"));
+        let mut lookups = 0;
+        let mut sleeps = Vec::new();
+        // Each attempt takes about 1s: the library's "prompt on" timeout.
+        let err = connect_port(
+            &confirmed,
+            || {
                 lookups += 1;
+                // Ends a retry loop that would otherwise never terminate.
+                assert!(
+                    lookups <= CONNECT_ATTEMPTS,
+                    "connect_port did not give up after {CONNECT_ATTEMPTS} attempts"
+                );
                 Ok(vec![cand(&path, Some("A"))])
-            });
-            let _ = tx.send((result.err(), lookups));
-        });
-        // Each attempt takes about 1s ("prompt on" timeout), each reset 2s.
-        let outcome = rx.recv_timeout(Duration::from_secs(30));
+            },
+            |duration| {
+                sleeps.push(duration);
+                await_reset(&resets);
+            },
+        )
+        .err();
 
         stop.store(true, Ordering::SeqCst);
         let device = device.join().unwrap();
-        let (err, lookups) = outcome.expect("connect_port did not give up");
         assert!(
             matches!(
                 err,
@@ -1030,6 +1067,7 @@ mod tests {
             "expected a handshake timeout, got {err:?}"
         );
         assert_eq!(lookups, CONNECT_ATTEMPTS);
+        assert_eq!(sleeps, [Duration::from_secs(2); CONNECT_ATTEMPTS - 1]);
         assert!(device.contains("reset\n"), "device saw {device:?}");
     }
 
